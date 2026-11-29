@@ -150,14 +150,25 @@ def get_cached_announcements_content() -> str:
         logger.exception("Failed to read announcement cache")
         return ""
 
-async def main():
-    worker = await start_announcement_refresh()
+_announcement_refresh_worker = None
+
+#force only one worker to ever be active
+async def try_start_announcement_refresh_worker():
+    """Start the announcement refresh worker if it isn't on, otherwise ignore"""
+    global _announcement_refresh_worker
+    
+    if _announcement_refresh_worker is None:
+        print("Started announcement refresh worker")
+        _announcement_refresh_worker = await start_announcement_refresh()
+    else:
+        print("Announcement refresh worker already live")
+        return
 
     # Keep the application running
-    await worker
+    await _announcement_refresh_worker
 
 if __name__ == "__main__":
     # asyncio.run(refresh_announcements())
 
     # print(get_cached_announcements_content()[:100])
-    asyncio.run(main())
+    asyncio.run(try_start_announcement_refresh_worker())

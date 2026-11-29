@@ -18,12 +18,13 @@ import sys
 from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
+import asyncio
 
 import numpy as np
 import ollama
 import yaml
 
-from external_auto_ingestion.announcements.announcementCache import get_cached_announcements_content
+from external_auto_ingestion.announcements.announcementCache import get_cached_announcements_content, try_start_announcement_refresh_worker
 
 # ---- Config ----------------------------------------------------------------
 DOCS_DIR = Path("data")
@@ -310,6 +311,9 @@ def build_index() -> dict:
 
 
 def load_index(force_rebuild: bool = False) -> tuple[list[dict], np.ndarray]:
+    #start announcement refresh worker
+    asyncio.run(try_start_announcement_refresh_worker())
+    
     index = None
     if INDEX_FILE.exists() and not force_rebuild:
         index = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
