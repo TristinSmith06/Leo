@@ -11,8 +11,8 @@ from announcementExtraction import get_latest_announcement_content
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CACHE_PATH = SCRIPT_DIR / "announcements.md"
-# REFRESH_INTERVAL = 60 * 60  # 60 minutes
-REFRESH_INTERVAL = 1
+REFRESH_INTERVAL = 60 * 60  # 60 minutes
+# REFRESH_INTERVAL = 1
 
 logger = logging.getLogger(__name__)
 
