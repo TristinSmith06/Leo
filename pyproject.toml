@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "Leo"
+description = "FHU RAG application"
+
+[tool.setuptools.packages.find]
+where = ["src"]
