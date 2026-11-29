@@ -27,9 +27,10 @@ import yaml
 from external_ingestion.announcements.announcementCache import get_cached_announcements_content, try_start_announcement_refresh_worker
 
 # ---- Config ----------------------------------------------------------------
-DOCS_DIR = Path("data")
-INDEX_FILE = Path("index.json")
+
 ROOT_DIR = Path(__file__).resolve().parents[2]
+DOCS_DIR = ROOT_DIR / Path("data")
+INDEX_FILE = ROOT_DIR / Path("index.json")
 
 EMBED_MODEL = "qwen3-embedding:0.6b"
 # Qwen3-Embedding is instruction-aware: documents are embedded as-is, and every query gets
