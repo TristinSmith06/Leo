@@ -4,6 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Leo"
+version = "0.1.0"
 description = "FHU RAG application"
 
 [tool.setuptools.packages.find]

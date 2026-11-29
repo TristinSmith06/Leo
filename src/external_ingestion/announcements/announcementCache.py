@@ -6,13 +6,16 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
+import threading
 
-from announcementExtraction import get_latest_announcement_content
+from external_ingestion.announcements.announcementExtraction import get_latest_announcement_content
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CACHE_PATH = SCRIPT_DIR / "announcements.md"
 REFRESH_INTERVAL = 60 * 60  # 60 minutes
 # REFRESH_INTERVAL = 1
+
+_announcement_refresh_thread: threading.Thread | None = None
 
 logger = logging.getLogger(__name__)
 
@@ -116,15 +119,6 @@ async def announcement_refresh_worker() -> None:
         await asyncio.sleep(REFRESH_INTERVAL)
 
 
-async def start_announcement_refresh() -> asyncio.Task:
-    """Start the background refresh task."""
-
-    return asyncio.create_task(
-        announcement_refresh_worker(),
-        name="announcement-refresh-worker",
-    )
-
-
 def get_cached_announcements_content() -> str:
     """Return cached announcement content without YAML frontmatter."""
 
@@ -150,22 +144,23 @@ def get_cached_announcements_content() -> str:
         logger.exception("Failed to read announcement cache")
         return ""
 
-_announcement_refresh_worker = None
-
 #force only one worker to ever be active
 async def try_start_announcement_refresh_worker():
     """Start the announcement refresh worker if it isn't on, otherwise ignore"""
-    global _announcement_refresh_worker
+    global _announcement_refresh_thread
     
-    if _announcement_refresh_worker is None:
-        print("Started announcement refresh worker")
-        _announcement_refresh_worker = await start_announcement_refresh()
-    else:
+    if _announcement_refresh_thread is not None and _announcement_refresh_thread.is_alive():
         print("Announcement refresh worker already live")
         return
-
-    # Keep the application running
-    await _announcement_refresh_worker
+    
+    print("Started announcement refresh worker")
+    
+    _announcement_refresh_thread = threading.Thread(
+        target=lambda: asyncio.run(announcement_refresh_worker()),
+        name = "announcement-refresh-worker",
+        daemon=True
+    )
+    _announcement_refresh_thread.start()
 
 if __name__ == "__main__":
     # asyncio.run(refresh_announcements())

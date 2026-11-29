@@ -29,7 +29,7 @@ from external_ingestion.announcements.announcementCache import get_cached_announ
 # ---- Config ----------------------------------------------------------------
 DOCS_DIR = Path("data")
 INDEX_FILE = Path("index.json")
-ROOT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = Path(__file__).resolve().parents[2]
 
 EMBED_MODEL = "qwen3-embedding:0.6b"
 # Qwen3-Embedding is instruction-aware: documents are embedded as-is, and every query gets
