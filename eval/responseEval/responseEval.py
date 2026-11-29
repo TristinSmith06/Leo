@@ -1,4 +1,4 @@
-from leo import answer
+from src.rag.leo_system import answer
 import pandas as pd
 import json
 import ollama
@@ -8,10 +8,6 @@ import sys
 
 PARENT_DIR = Path(__file__).parent
 
-#add root to path to allow for easy import of answer wrapper
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))
-from leo import wrapper
 
 # ============================================================
 # CONFIGURATION

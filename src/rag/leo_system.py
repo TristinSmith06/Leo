@@ -7,7 +7,7 @@
     Put .txt / .md files in ./data
     A file may start with YAML frontmatter (--- fenced); its fields go to the LLM, and "source" is the
     chunk source (a file without one uses its file path)
-    python leo.py
+    python leo_system.py
     --reindex (force rebuild of vector db)
 """
 
@@ -24,7 +24,7 @@ import numpy as np
 import ollama
 import yaml
 
-from external_auto_ingestion.announcements.announcementCache import get_cached_announcements_content, try_start_announcement_refresh_worker
+from external_ingestion.announcements.announcementCache import get_cached_announcements_content, try_start_announcement_refresh_worker
 
 # ---- Config ----------------------------------------------------------------
 DOCS_DIR = Path("data")
