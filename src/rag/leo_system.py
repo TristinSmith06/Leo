@@ -48,8 +48,9 @@ CHUNK_SIZE = 500          # characters per chunk
 CHUNK_OVERLAP = 80        # characters repeated between neighboring chunks of one section
 TOP_K_DENSE = 30          # chunks taken from dense (embedding) retrieval
 TOP_K_SPARSE = 30         # chunks taken from sparse (BM25 keyword) retrieval
-TOP_K_FUSED = 8           # chunks passed to the LLM (best by rerank score, or by RRF score if not reranking)
+TOP_K_FUSED = 8           # most chunks passed to the LLM (best by rerank score, or by RRF score if not reranking)
 USE_RERANKING = True      # True: rerank every fused chunk; False: take the top TOP_K_FUSED by RRF score
+RERANK_MIN_SCORE = 0.3    # reranked chunks scoring below this are not given to the LLM (ignored if USE_RERANKING is False)
 RRF_K = 60                # reciprocal rank fusion constant: score = 1 / (RRF_K + rank)
 BM25_K1 = 1.5             # BM25 term-frequency saturation
 BM25_B = 0.75             # BM25 document-length normalization
@@ -490,8 +491,9 @@ def retrieve_chunks(query: str, records: list[dict], matrix: np.ndarray,
     """Hybrid retrieval, optionally followed by reranking.
 
     Dense (embeddings) and sparse (BM25) results are merged with reciprocal rank fusion (RRF).
-    If USE_RERANKING, every fused chunk is reranked and the best k_final are returned;
-    otherwise the k_final chunks with the highest RRF score are returned.
+    If USE_RERANKING, every fused chunk is reranked, chunks scoring below RERANK_MIN_SCORE are
+    dropped, and the best k_final of the rest are returned (so fewer than k_final, or none, can come
+    back); otherwise the k_final chunks with the highest RRF score are returned.
     """
     # Dense: cosine similarity between the query embedding and every chunk embedding.
     q = embed_query(query)
@@ -514,7 +516,8 @@ def retrieve_chunks(query: str, records: list[dict], matrix: np.ndarray,
     candidates = sorted(fused, key=fused.get, reverse=True)
     if USE_RERANKING:
         relevance = rerank_scores(query, [records[i]["text"] for i in candidates])
-        order = sorted(range(len(candidates)), key=lambda n: relevance[n], reverse=True)[:k_final]
+        order = sorted(range(len(candidates)), key=lambda n: relevance[n], reverse=True)
+        order = [n for n in order if relevance[n] >= RERANK_MIN_SCORE][:k_final]
     else:
         relevance = [None] * len(candidates)  # no rerank score without reranking
         order = list(range(len(candidates)))[:k_final]  # candidates are already in RRF order
@@ -558,7 +561,7 @@ def build_messages(query: str, hits: list[dict]) -> list[dict]:
     context = "\n\n".join(format_document(h) for h in hits)
 
     if not context:
-        context = "(No reference documents retrieved.)"
+        context = "(No additional relevant document chunks were retrieved.)"
 
     user_content = f"""\
     <current_date>
@@ -608,7 +611,8 @@ def retrieve(question: str) -> list[dict]:
     """Run hybrid retrieval and reranking for a question and return the chunks with their scores.
 
     The list holds the chunks that would be given to the LLM, in the order the reranker chose
-    (best first; RRF order if USE_RERANKING is False). Each item looks like:
+    (best first; RRF order if USE_RERANKING is False). Chunks the reranker scored below
+    RERANK_MIN_SCORE are left out, so the list can be empty. Each item looks like:
 
         {"scores": {"rerank": 0.97, "rrf": 0.0328, "dense_rank": 1, "sparse_rank": 4},
          "chunk":  {"metadata": {...}, "header": "...", "content": "...", "text": "..."}}
@@ -648,8 +652,10 @@ def main():
 
         # Retrieval is fast, so show what was found right away...
         hits = retrieve_chunks(query, records, matrix)
-        print(f"\n{TOP_K_FUSED} Most relevant passages:")
+        print(f"\n{len(hits)} Most relevant passages:")
         print("(Note: RRF scores are multiplied by 100 for readability.)")
+        if not hits:
+            print(f"  None scored at or above RERANK_MIN_SCORE ({RERANK_MIN_SCORE}); no document chunks go to the LLM.")
         for h in hits:
             preview = " ".join(h["text"].split())[:50]
             rerank = f"rerank {h['rerank_score']:.2f} | " if h["rerank_score"] is not None else ""

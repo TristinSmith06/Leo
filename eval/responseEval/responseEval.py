@@ -1,4 +1,4 @@
-from src.rag.leo_system import answer
+from rag.leo_system import answer
 import pandas as pd
 import json
 import ollama
