@@ -106,6 +106,9 @@ def generate_stream(messages: list[dict]):
         options={
             "num_predict": llm_config['max_answer_tokens'],
             "temperature": llm_config['temperature'],
+            "top_p": llm_config['top_p'],
+            "top_k": llm_config['top_k'],
+            "min_p": llm_config['min_p'],
             "num_ctx": NUM_CTX,
             "think": False
             },
