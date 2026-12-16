@@ -101,6 +101,8 @@ def extract_text(html, base_url=""):
             output.append(line)
     return "\n".join(output)
 
+def get_source_link():
+    return URL
 
 # Extract announcement data from URL
 def get_latest_announcement_content():
@@ -122,10 +124,12 @@ def get_latest_announcement_content():
     except requests.RequestException:
         return FAILURE_FLAG
 
-    return {
-        "source": resp.url,
-        "content": extract_text(resp.text, resp.url)
-    }
+    # return {
+    #     "source": resp.url,
+    #     "content": extract_text(resp.text, resp.url)
+    # }
+
+    return extract_text(resp.text, resp.url)
 
 
 def main():

@@ -24,7 +24,7 @@ import numpy as np
 import ollama
 import yaml
 
-from tools.announcements.announcementCache import get_cached_announcements_content, try_start_announcement_refresh_worker
+from tools.announcements.announcementCache import get_cached_announcements_content
 
 # ---- Config ----------------------------------------------------------------
 
@@ -316,8 +316,6 @@ def build_index() -> dict:
 
 
 def load_index(force_rebuild: bool = False) -> tuple[list[dict], np.ndarray]:
-    #start announcement refresh worker
-    asyncio.run(try_start_announcement_refresh_worker())
     
     index = None
     if INDEX_FILE.exists() and not force_rebuild:
@@ -390,7 +388,6 @@ RERANK_PREFIX = ("<|im_start|>system\nJudge whether the Document meets the requi
                  "<|im_end|>\n<|im_start|>user\n")
 RERANK_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
-_reranker = None
 
 
 def _gpu_usable(torch) -> bool:
@@ -446,22 +443,53 @@ def _pick_device_and_dtype(torch):
     return device, dtype
 
 
+
+
+import threading
+
+_reranker = None
+_reranker_lock = threading.Lock()
+
+
 def get_reranker():
     """Load the reranker once; the first question after startup pays the load time."""
     global _reranker
+
     if _reranker is None:
-        import os
-        import torch
-        # transformers 5 loads model weights on a thread pool, which hard-crashes (no error
-        # message) on some Windows setups. This makes it load on the main thread instead.
-        os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-        device, dtype = _pick_device_and_dtype(torch)
-        print(f"Loading reranker {RERANK_MODEL} on {device} ({str(dtype).replace('torch.', '')}), first question only...")
-        tokenizer = AutoTokenizer.from_pretrained(RERANK_MODEL, padding_side="left")
-        model = AutoModelForCausalLM.from_pretrained(RERANK_MODEL).to(device=device, dtype=dtype).eval()
-        _reranker = (tokenizer, model,
-                     tokenizer.convert_tokens_to_ids("yes"), tokenizer.convert_tokens_to_ids("no"))
+        with _reranker_lock:
+            if _reranker is None:
+                import os
+                import torch
+
+                # transformers 5 loads model weights on a thread pool, which hard-crashes
+                # on some Windows setups. Force loading on the main thread instead.
+                os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
+
+                from transformers import AutoModelForCausalLM, AutoTokenizer
+
+                device, dtype = _pick_device_and_dtype(torch)
+
+                print(
+                    f"Loading reranker {RERANK_MODEL} on {device} "
+                    f"({str(dtype).replace('torch.', '')}), first question only..."
+                )
+
+                tokenizer = AutoTokenizer.from_pretrained(
+                    RERANK_MODEL, padding_side="left"
+                )
+                model = (
+                    AutoModelForCausalLM.from_pretrained(RERANK_MODEL)
+                    .to(device=device, dtype=dtype)
+                    .eval()
+                )
+
+                _reranker = (
+                    tokenizer,
+                    model,
+                    tokenizer.convert_tokens_to_ids("yes"),
+                    tokenizer.convert_tokens_to_ids("no"),
+                )
+
     return _reranker
 
 
@@ -642,6 +670,10 @@ def retrieve(question: str, verbose: bool = True) -> list[dict]:
     """
     records, matrix = _get_index()
     hits = retrieve_chunks(_clean_question(question), records, matrix)
+
+    if len(hits) == 0:
+        return [{'Retrieval Failed' : f'0 relevant documents found after searching ({question})'}]
+
     if verbose:
         return [{"scores": {"rerank": h["rerank_score"], "rrf": h["rrf_score"],
                             "dense_rank": h["dense_rank"], "sparse_rank": h["sparse_rank"]},

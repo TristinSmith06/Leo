@@ -2,6 +2,7 @@
 data/
 index.json
 announcements.md
+eval/responseEval/*.csv
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

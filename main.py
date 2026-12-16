@@ -14,6 +14,7 @@ def main():
         "recursion_limit": 12,
     }
 
+
     # Set to False to disable LangSmith tracing for each invocation.
     enable_tracing = True
 
