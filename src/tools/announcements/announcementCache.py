@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import threading
 
-from external_ingestion.announcements.announcementExtraction import get_latest_announcement_content
+from tools.announcements.announcementExtraction import get_latest_announcement_content
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CACHE_PATH = SCRIPT_DIR / "announcements.md"

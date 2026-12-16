@@ -24,11 +24,11 @@ import numpy as np
 import ollama
 import yaml
 
-from external_ingestion.announcements.announcementCache import get_cached_announcements_content, try_start_announcement_refresh_worker
+from tools.announcements.announcementCache import get_cached_announcements_content, try_start_announcement_refresh_worker
 
 # ---- Config ----------------------------------------------------------------
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
+ROOT_DIR = Path(__file__).resolve().parents[3]
 DOCS_DIR = ROOT_DIR / Path("data")
 INDEX_FILE = ROOT_DIR / Path("index.json")
 
@@ -46,9 +46,9 @@ KEEP_ALIVE = "30m"        # keep models loaded in RAM between questions
 
 CHUNK_SIZE = 500          # characters per chunk
 CHUNK_OVERLAP = 80        # characters repeated between neighboring chunks of one section
-TOP_K_DENSE = 30          # chunks taken from dense (embedding) retrieval
-TOP_K_SPARSE = 30         # chunks taken from sparse (BM25 keyword) retrieval
-TOP_K_FUSED = 8           # most chunks passed to the LLM (best by rerank score, or by RRF score if not reranking)
+TOP_K_DENSE = 20          # chunks taken from dense (embedding) retrieval
+TOP_K_SPARSE = 20         # chunks taken from sparse (BM25 keyword) retrieval
+TOP_K_FUSED = 5           # most chunks passed to the LLM (best by rerank score, or by RRF score if not reranking)
 USE_RERANKING = True      # True: rerank every fused chunk; False: take the top TOP_K_FUSED by RRF score
 RERANK_MIN_SCORE = 0.3    # reranked chunks scoring below this are not given to the LLM (ignored if USE_RERANKING is False)
 RRF_K = 60                # reciprocal rank fusion constant: score = 1 / (RRF_K + rank)
@@ -610,26 +610,45 @@ def _clean_question(question: str) -> str:
     return question
 
 
-def retrieve(question: str) -> list[dict]:
-    """Run hybrid retrieval and reranking for a question and return the chunks with their scores.
+def retrieve(question: str, verbose: bool = True) -> list[dict]:
+    """Run hybrid retrieval and reranking for a question and return the chunks.
 
     The list holds the chunks that would be given to the LLM, in the order the reranker chose
     (best first; RRF order if USE_RERANKING is False). Chunks the reranker scored below
-    RERANK_MIN_SCORE are left out, so the list can be empty. Each item looks like:
+    RERANK_MIN_SCORE are left out, so the list can be empty.
+
+    With verbose=False, each item holds only the chunk's metadata, header and
+    content, which is what an agent needs to answer and cite a source:
+
+        {"metadata": {"source": "...", "date_extracted": "...", ...},
+         "header": "...",
+         "content": "..."}
+
+    With verbose=True (default), each item is the full record, including the scores (useful for debugging
+    and evaluation):
 
         {"scores": {"rerank": 0.97, "rrf": 0.0328, "dense_rank": 1, "sparse_rank": 4},
          "chunk":  {"metadata": {...}, "header": "...", "content": "...", "text": "..."}}
 
-    "rrf" is the raw RRF score (not multiplied by 100). "rerank" is None when reranking is off,
-    and a rank is None if that retriever did not return the chunk. "content" is the chunk text the
-    LLM reads; "text" is the location-prefixed version used for embedding, BM25 and reranking.
+    "header" is the section heading ("" if the chunk has none) and "content" is the bare chunk.
+    "text" (verbose only) is the chunk preceded by a line giving its location (folder > file >
+    section header); it is what is embedded, keyword-searched and reranked. "rrf" is the raw RRF
+    score (not multiplied by 100). "rerank" is None when reranking is off, and a rank is None if
+    that retriever did not return the chunk.
+
+    Args:
+        question: The question to search for. Must not be blank (raises ValueError).
+        verbose: If True, return the full dicts with scores. Defaults to True.
     """
     records, matrix = _get_index()
     hits = retrieve_chunks(_clean_question(question), records, matrix)
-    return [{"scores": {"rerank": h["rerank_score"], "rrf": h["rrf_score"],
-                        "dense_rank": h["dense_rank"], "sparse_rank": h["sparse_rank"]},
-             "chunk": {"metadata": dict(h["metadata"]), "header": h["header"],
-                       "content": h["content"], "text": h["text"]}}
+    if verbose:
+        return [{"scores": {"rerank": h["rerank_score"], "rrf": h["rrf_score"],
+                            "dense_rank": h["dense_rank"], "sparse_rank": h["sparse_rank"]},
+                 "chunk": {"metadata": dict(h["metadata"]), "header": h["header"],
+                           "content": h["content"], "text": h["text"]}}
+                for h in hits]
+    return [{"metadata": dict(h["metadata"]), "header": h["header"], "content": h["content"]}
             for h in hits]
 
 
