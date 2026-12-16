@@ -163,7 +163,7 @@ async def try_start_announcement_refresh_worker():
     _announcement_refresh_thread.start()
 
 if __name__ == "__main__":
-    # asyncio.run(refresh_announcements())
+    asyncio.run(refresh_announcements())
 
     # print(get_cached_announcements_content()[:100])
-    asyncio.run(try_start_announcement_refresh_worker())
+    # asyncio.run(try_start_announcement_refresh_worker())

@@ -105,18 +105,27 @@ def extract_text(html, base_url=""):
 # Extract announcement data from URL
 def get_latest_announcement_content():
     """
-    Fetch URL and return its extracted text as a string.
+    Fetch URL and return a dictionary containing the source URL
+    and its extracted text.
 
     Applies the same extraction as the command-line tool (exclusion lists,
     h3 section headers, btn-link conversion). TEXT_FLAG is not included.
     Returns FAILURE_FLAG if the page can't be fetched.
     """
     try:
-        resp = requests.get(URL, timeout=15, headers={"User-Agent": "SimpleTextCrawler/1.0"})
+        resp = requests.get(
+            URL,
+            timeout=15,
+            headers={"User-Agent": "SimpleTextCrawler/1.0"}
+        )
         resp.raise_for_status()
     except requests.RequestException:
         return FAILURE_FLAG
-    return extract_text(resp.text, resp.url)
+
+    return {
+        "source": resp.url,
+        "content": extract_text(resp.text, resp.url)
+    }
 
 
 def main():
@@ -145,4 +154,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # main()
+    print(get_latest_announcement_content())

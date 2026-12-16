@@ -27,8 +27,4 @@ def build_graph():
 
     builder.add_edge("tools", "agent")
 
-    checkpointer = InMemorySaver()
-
-    return builder.compile(
-        checkpointer=checkpointer
-    )
+    return builder.compile()
