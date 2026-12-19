@@ -3,6 +3,7 @@ data/
 index.json
 announcements.md
 eval/responseEval/*.csv
+ingestion_pipeline/webscrape_result
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

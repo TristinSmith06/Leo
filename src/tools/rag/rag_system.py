@@ -18,7 +18,6 @@ import sys
 from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
-import asyncio
 
 import numpy as np
 import ollama
@@ -57,7 +56,7 @@ BM25_B = 0.75             # BM25 document-length normalization
 NUM_CTX = 16384           # LLM context window (tokens); must fit the final chunks (~150 tokens each) plus the prompt
 RERANK_MODEL = "Qwen/Qwen3-Reranker-0.6B"   # downloaded from Hugging Face on first use
 RERANK_TASK = "Given a student's question about campus services, people, or policies, retrieve the passages that answer it"
-RERANK_BATCH = 16         # chunks scored per forward pass; lower it if the GPU runs out of memory
+RERANK_BATCH = 8         # chunks scored per forward pass; lower it if the GPU runs out of memory
 RERANK_MAX_LENGTH = 1024  # max tokens per (instruction + question + chunk)
 RERANK_DEVICE = "auto"     # "auto" uses a GPU if one is usable; or force "cuda" / "cpu"
 RERANK_DTYPE = "auto"      # "auto" picks the best for your GPU; or "float32" / "float16" / "bfloat16"
@@ -493,27 +492,67 @@ def get_reranker():
     return _reranker
 
 
+# Drop-in replacement for rerank_scores() in leo_system.py (get_reranker() is unchanged).
+# It uses RERANK_PREFIX, RERANK_SUFFIX, RERANK_TASK, RERANK_BATCH and RERANK_MAX_LENGTH from that file.
+
+
+def _score_batch(pairs: list[str], tokenizer, model, yes_id: int, no_id: int,
+                 prefix: list[int], suffix: list[int]) -> list[float]:
+    """Score one batch of "instruction + query + document" strings (probability of "yes")."""
+    import torch
+    inputs = tokenizer(pairs, padding=False, truncation="longest_first", return_attention_mask=False,
+                       max_length=RERANK_MAX_LENGTH - len(prefix) - len(suffix))
+    for j, ids in enumerate(inputs["input_ids"]):
+        inputs["input_ids"][j] = prefix + ids + suffix
+    inputs = tokenizer.pad(inputs, padding=True, return_tensors="pt", max_length=RERANK_MAX_LENGTH)
+    inputs = {key: value.to(model.device) for key, value in inputs.items()}
+    with torch.no_grad():
+        # logits_to_keep=1 computes the vocabulary scores (about 152,000 per token) for the LAST
+        # token only. The default computes them for every token in the batch, which takes
+        # gigabytes of GPU memory (16 chunks x 350 tokens x 152k x 4 bytes is about 3.4 GB).
+        logits = model(**inputs, logits_to_keep=1).logits[:, -1, :].float()
+    pair_logits = torch.stack([logits[:, no_id], logits[:, yes_id]], dim=1)
+    return torch.nn.functional.log_softmax(pair_logits, dim=1)[:, 1].exp().tolist()
+
+
 def rerank_scores(query: str, texts: list[str]) -> list[float]:
-    """Return one relevance score (probability of "yes", 0 to 1) per text for this query."""
+    """Return one relevance score (probability of "yes", 0 to 1) per text for this query.
+
+    Scores come back in the same order as `texts`. Texts are scored in batches of similar length
+    to limit padding. If the GPU runs out of memory, the batch size is halved and the batch is
+    retried. When finished, cached GPU memory is handed back so other programs sharing the GPU
+    (such as Ollama) can use it.
+    """
     import torch
     tokenizer, model, yes_id, no_id = get_reranker()
     prefix = tokenizer.encode(RERANK_PREFIX, add_special_tokens=False)
     suffix = tokenizer.encode(RERANK_SUFFIX, add_special_tokens=False)
-    scores = []
-    for start in range(0, len(texts), RERANK_BATCH):
-        pairs = [f"<Instruct>: {RERANK_TASK}\n<Query>: {query}\n<Document>: {t}"
-                 for t in texts[start:start + RERANK_BATCH]]
-        inputs = tokenizer(pairs, padding=False, truncation="longest_first", return_attention_mask=False,
-                           max_length=RERANK_MAX_LENGTH - len(prefix) - len(suffix))
-        for j, ids in enumerate(inputs["input_ids"]):
-            inputs["input_ids"][j] = prefix + ids + suffix
-        inputs = tokenizer.pad(inputs, padding=True, return_tensors="pt", max_length=RERANK_MAX_LENGTH)
-        inputs = {key: value.to(model.device) for key, value in inputs.items()}
-        with torch.no_grad():
-            logits = model(**inputs).logits[:, -1, :].float()
-        pair_logits = torch.stack([logits[:, no_id], logits[:, yes_id]], dim=1)
-        scores += torch.nn.functional.log_softmax(pair_logits, dim=1)[:, 1].exp().tolist()
-    return scores
+
+    # Score similar-length texts together so a single long chunk doesn't pad a whole batch.
+    by_length = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    pairs = [f"<Instruct>: {RERANK_TASK}\n<Query>: {query}\n<Document>: {texts[i]}" for i in by_length]
+
+    scores, start, batch = [], 0, RERANK_BATCH
+    while start < len(pairs):
+        chunk = pairs[start:start + batch]
+        try:
+            scores += _score_batch(chunk, tokenizer, model, yes_id, no_id, prefix, suffix)
+            start += len(chunk)
+        except Exception as error:
+            # Out of GPU memory is recoverable: free cached memory and try a smaller batch.
+            if "out of memory" not in str(error).lower() or batch == 1:
+                raise
+            torch.cuda.empty_cache()
+            batch = max(1, batch // 2)
+            print(f"Reranker ran out of GPU memory; retrying with batches of {batch}.")
+
+    if model.device.type == "cuda":
+        torch.cuda.empty_cache()  # return cached memory to the driver
+
+    ordered = [0.0] * len(texts)  # put the scores back in the caller's order
+    for position, original_index in enumerate(by_length):
+        ordered[original_index] = scores[position]
+    return ordered
 
 
 def retrieve_chunks(query: str, records: list[dict], matrix: np.ndarray,
