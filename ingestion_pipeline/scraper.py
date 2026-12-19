@@ -287,7 +287,7 @@ def save_manifest(path: Path, manifest: dict) -> None:
 
 def crawl(start_url, output_dir, delay=0.5, max_pages=None, respect_robots=True,
           timeout=15, ignore_paths=None, fresh=False):
-    ignore_paths = list(ignore_paths or [])
+    ignore_paths = list(IGNORE_PATHS if ignore_paths is None else ignore_paths)
     start_url = normalize_url(start_url)
     host = urlparse(start_url).netloc
 
@@ -427,7 +427,7 @@ def crawl(start_url, output_dir, delay=0.5, max_pages=None, respect_robots=True,
 
 
 def build_webscrape_dir():
-    crawl(start_url="https://fhu.edu", output_dir="webscrape_result", delay=0.8, max_pages=100, respect_robots=False, fresh=True)
+    crawl(start_url="https://fhu.edu", output_dir="webscrape_result", delay=0.7, max_pages=None, respect_robots=False, fresh=True)
 
 
 if __name__ == "__main__":

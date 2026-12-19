@@ -6,6 +6,7 @@ eval/responseEval/*.csv
 ingestion_pipeline/webscrape_result
 ingestion_pipeline/raw_data_parsed
 ingestion_pipeline/raw_data/*
+chroma_db
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -1,5 +1,5 @@
 """
-    pip install -U ollama numpy
+    pip install -U ollama numpy chromadb
     pip install torch transformers
     ollama pull qwen3-embedding:0.6b
     ollama pull qwen3:30b-a3b-instruct-2507-q4_K_M
@@ -8,7 +8,7 @@
     A file may start with YAML frontmatter (--- fenced); its fields go to the LLM, and "source" is the
     chunk source (a file without one uses its file path)
     python leo_system.py
-    --reindex (force rebuild of vector db)
+    --reindex [directory]   (clear the vector db and re-ingest from a directory; default ./data)
 """
 
 import json
@@ -19,9 +19,11 @@ from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
 
+import chromadb
 import numpy as np
 import ollama
 import yaml
+from chromadb.config import Settings
 
 from tools.announcements.announcementCache import get_cached_announcements_content
 
@@ -29,7 +31,10 @@ from tools.announcements.announcementCache import get_cached_announcements_conte
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
 DOCS_DIR = ROOT_DIR / Path("data")
-INDEX_FILE = ROOT_DIR / Path("index.json")
+CHROMA_DIR = ROOT_DIR / Path("chroma_db")   # where the local vector database is stored
+CHROMA_COLLECTION = "leo_chunks"            # name of the collection holding every chunk
+CHROMA_HOST = None                          # set (with CHROMA_PORT) to use a Chroma server instead of a local folder
+CHROMA_PORT = 8000
 
 EMBED_MODEL = "qwen3-embedding:0.6b"
 # Qwen3-Embedding is instruction-aware: documents are embedded as-is, and every query gets
@@ -269,7 +274,7 @@ def chunk_document(rel_path: Path, text: str, metadata: dict) -> list[dict]:
 
 
 def index_meta() -> dict:
-    """Settings that change the vectors; a mismatch means the index is stale."""
+    """Settings that change the vectors; the database records them so a mismatch can be reported."""
     return {
         "embed_model": EMBED_MODEL,
         "doc_prefix": DOC_PREFIX,
@@ -279,21 +284,64 @@ def index_meta() -> dict:
     }
 
 
-def build_index() -> dict:
-    """Read every doc, chunk it, embed the chunks, and save to disk."""
+# ---- Vector database (Chroma) ----------------------------------------------
+def _get_client():
+    """Open Chroma: a local folder, or a Chroma server if CHROMA_HOST is set."""
+    settings = Settings(anonymized_telemetry=False)
+    if CHROMA_HOST:
+        return chromadb.HttpClient(host=CHROMA_HOST, port=CHROMA_PORT, settings=settings)
+    CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+    return chromadb.PersistentClient(path=str(CHROMA_DIR), settings=settings)
+
+
+def _new_collection(client):
+    """Create the empty collection with cosine distance, recording the index settings on it."""
+    try:  # newer Chroma versions
+        return client.create_collection(CHROMA_COLLECTION, embedding_function=None, metadata=index_meta(),
+                                        configuration={"hnsw": {"space": "cosine"}})
+    except Exception:  # older versions take the distance function in the metadata
+        return client.create_collection(CHROMA_COLLECTION, embedding_function=None,
+                                        metadata={**index_meta(), "hnsw:space": "cosine"})
+
+
+def read_documents(directory: Path) -> list[dict]:
+    """Read and chunk every .txt / .md file under a directory (same chunking as always).
+
+    Each record has: id, seq (global order), metadata, header, content, text.
+    """
     records = []
-    for path in sorted(DOCS_DIR.rglob("*")):
+    for path in sorted(directory.rglob("*")):
         if path.suffix.lower() not in EXTENSIONS:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         fields, text = extract_frontmatter(text)  # frontmatter, if any, is removed from the text
-        rel_path = path.relative_to(DOCS_DIR)
+        rel_path = path.relative_to(directory)
         metadata = {"source": rel_path.as_posix(), **fields}  # the file's own "source" field wins
-        records.extend(chunk_document(rel_path, text, metadata))
+        for n, record in enumerate(chunk_document(rel_path, text, metadata)):
+            record["id"] = f"{rel_path.as_posix()}#{n}"
+            record["seq"] = len(records)
+            records.append(record)
+    return records
 
+
+def rebuild_database(directory: str | Path = DOCS_DIR) -> int:
+    """Clear the vector database and ingest every .txt / .md file under `directory`.
+
+    Chunking, frontmatter handling and embeddings are exactly as before; only the storage changed.
+    Everything is read and embedded BEFORE the old data is deleted, so an empty or missing directory
+    (or a failed embedding call) leaves the existing database untouched. Returns the number of
+    chunks stored. In this process the next question reloads automatically. Another running process
+    reloads on its own only if the chunk count changed (or the collection was replaced), so restart
+    it after a rebuild that happens to produce the same number of chunks.
+    """
+    global _index
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Directory not found: {directory}")
+    records = read_documents(directory)
     if not records:
-        sys.exit(f"No {', '.join(EXTENSIONS)} files found in ./{DOCS_DIR}")
- 
+        raise ValueError(f"No {', '.join(sorted(EXTENSIONS))} files found in {directory}")
+
     print(f"Begin embedding {len(records)} chunks")
 
     vectors = []
@@ -304,29 +352,62 @@ def build_index() -> dict:
         embedded = min(i + 32, len(records))
         print(f"\rEmbedding chunks [{embedded} / {len(records)}] ({(embedded / len(records)) * 100:.2f}%)", end="", flush=True)
 
-    print()  # newline when complete    
-        
-    
+    print()  # newline when complete
     matrix = np.vstack(vectors)
 
-    index = {"meta": index_meta(), "records": records, "embeddings": matrix.tolist()}
-    INDEX_FILE.write_text(json.dumps(index), encoding="utf-8")
-    return index
+    client = _get_client()
+    try:
+        client.delete_collection(CHROMA_COLLECTION)
+    except Exception:
+        pass  # nothing to delete on the first run
+    collection = _new_collection(client)
+    for i in range(0, len(records), 500):
+        part = records[i:i + 500]
+        collection.add(
+            ids=[r["id"] for r in part],
+            embeddings=matrix[i:i + 500].tolist(),
+            documents=[r["text"] for r in part],  # "text" is what BM25 and the reranker use
+            metadatas=[{"seq": r["seq"], "header": r["header"], "content": r["content"],
+                        "metadata_json": json.dumps(r["metadata"], ensure_ascii=False)} for r in part],
+        )
+
+    _index = None  # readers in this process reload on their next call
+    print(f"Stored {len(records)} chunks in Chroma collection '{CHROMA_COLLECTION}'")
+    return len(records)
 
 
-def load_index(force_rebuild: bool = False) -> tuple[list[dict], np.ndarray]:
-    
-    index = None
-    if INDEX_FILE.exists() and not force_rebuild:
-        index = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
-        if index.get("meta") != index_meta():
-            print("Index was built with different settings; rebuilding.")
-            index = None
-    if index is None:
-        index = build_index()
-    matrix = np.array(index["embeddings"], dtype=np.float32)
-    matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)  # normalize for cosine similarity
-    return index["records"], matrix
+def _warn_if_settings_differ(collection) -> None:
+    built = collection.metadata or {}
+    differs = [k for k, v in index_meta().items() if str(built.get(k, "")) != str(v)]
+    if differs:
+        print(f"Warning: the database was built with different settings ({', '.join(differs)}); "
+              "rebuild it with rebuild_database().")
+
+
+def load_index() -> tuple[list[dict], "chromadb.Collection"]:
+    """Open the Chroma collection and load its chunks into memory (BM25 needs the text).
+
+    Returns (records, collection). The vectors stay in Chroma; dense search queries it directly.
+    Raises RuntimeError if the database is missing or empty: build it with rebuild_database().
+    """
+    try:
+        collection = _get_client().get_collection(CHROMA_COLLECTION, embedding_function=None)
+    except Exception as error:
+        raise RuntimeError("No vector database found. Build it with rebuild_database(<directory>) "
+                           "(or: python rag_system.py --reindex <directory>).") from error
+    total = collection.count()
+    if total == 0:
+        raise RuntimeError("The vector database is empty. Build it with rebuild_database(<directory>).")
+    _warn_if_settings_differ(collection)
+
+    records = []
+    for offset in range(0, total, 1000):
+        page = collection.get(include=["documents", "metadatas"], limit=1000, offset=offset)
+        for id_, text, meta in zip(page["ids"], page["documents"], page["metadatas"]):
+            records.append({"id": id_, "seq": meta["seq"], "text": text, "header": meta["header"],
+                            "content": meta["content"], "metadata": json.loads(meta["metadata_json"])})
+    records.sort(key=lambda r: r["seq"])  # back to file order
+    return records, collection
 
 
 # ---- Retrieval + answering --------------------------------------------------
@@ -555,20 +636,21 @@ def rerank_scores(query: str, texts: list[str]) -> list[float]:
     return ordered
 
 
-def retrieve_chunks(query: str, records: list[dict], matrix: np.ndarray,
+def retrieve_chunks(query: str, records: list[dict], collection,
              k_dense: int = TOP_K_DENSE, k_sparse: int = TOP_K_SPARSE,
              k_final: int = TOP_K_FUSED) -> list[dict]:
     """Hybrid retrieval, optionally followed by reranking.
 
-    Dense (embeddings) and sparse (BM25) results are merged with reciprocal rank fusion (RRF).
-    If USE_RERANKING, every fused chunk is reranked, chunks scoring below RERANK_MIN_SCORE are
+    Dense (embeddings, searched in Chroma) and sparse (BM25) results are merged with reciprocal
+    rank fusion (RRF). If USE_RERANKING, every fused chunk is reranked, chunks scoring below RERANK_MIN_SCORE are
     dropped, and the best k_final of the rest are returned (so fewer than k_final, or none, can come
     back); otherwise the k_final chunks with the highest RRF score are returned.
     """
-    # Dense: cosine similarity between the query embedding and every chunk embedding.
-    q = embed_query(query)
-    q /= np.linalg.norm(q)
-    dense_top = [int(i) for i in np.argsort(matrix @ q)[::-1][:k_dense]]
+    # Dense: Chroma returns the nearest chunk embeddings (cosine distance), best first.
+    found = collection.query(query_embeddings=[embed_query(query).tolist()],
+                             n_results=min(k_dense, len(records)), include=["distances"])
+    position = {r["id"]: i for i, r in enumerate(records)}
+    dense_top = [position[id_] for id_ in found["ids"][0] if id_ in position]
 
     # Sparse: BM25 keyword scores. Chunks sharing no query term (score 0) are left out.
     sparse_scores = get_bm25(records).scores(query)
@@ -659,14 +741,19 @@ def build_messages(query: str, hits: list[dict]) -> list[dict]:
 
 
 # ---- Public API (call these from other code instead of using the CLI) -------
-_index = None  # (records, matrix); loaded on first use, then reused for every call
+_index = None  # (records, collection); loaded on first use, then reused for every call
 
 
-def _get_index() -> tuple[list[dict], np.ndarray]:
-    """Load (or build, if missing or stale) the vector index once and reuse it."""
+def _get_index() -> tuple[list[dict], "chromadb.Collection"]:
+    """Load the chunks from Chroma once and reuse them. Reloads if the database has been rebuilt."""
     global _index
-    if _index is None:
-        _index = load_index()
+    if _index is not None:
+        try:
+            if _index[1].count() == len(_index[0]):
+                return _index
+        except Exception:
+            pass  # the collection was replaced by a rebuild; reload below
+    _index = load_index()
     return _index
 
 
@@ -707,8 +794,8 @@ def retrieve(question: str, verbose: bool = True) -> list[dict]:
         question: The question to search for. Must not be blank (raises ValueError).
         verbose: If True, return the full dicts with scores. Defaults to True.
     """
-    records, matrix = _get_index()
-    hits = retrieve_chunks(_clean_question(question), records, matrix)
+    records, collection = _get_index()
+    hits = retrieve_chunks(_clean_question(question), records, collection)
 
     if len(hits) == 0:
         return [{'Retrieval Failed' : f'0 relevant documents found after searching ({question})'}]
@@ -728,15 +815,19 @@ def answer(question: str) -> str:
 
     Runs the same pipeline as the CLI: the same retrieval and reranking, prompt and model settings.
     """
-    records, matrix = _get_index()
+    records, collection = _get_index()
     question = _clean_question(question)
-    hits = retrieve_chunks(question, records, matrix)
+    hits = retrieve_chunks(question, records, collection)
     return "".join(generate_stream(build_messages(question, hits))).strip()
 
 
 # ---- CLI --------------------------------------------------------------------
 def main():
-    records, matrix = load_index(force_rebuild="--reindex" in sys.argv)
+    if "--reindex" in sys.argv:  # optional directory after the flag; defaults to DOCS_DIR
+        i = sys.argv.index("--reindex")
+        has_dir = i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("--")
+        rebuild_database(sys.argv[i + 1] if has_dir else DOCS_DIR)
+    records, collection = load_index()
     print(f"Loaded {len(records)} chunks.")
     while True:
         query = input("\nInput >> ").strip()
@@ -744,7 +835,7 @@ def main():
             break
 
         # Retrieval is fast, so show what was found right away...
-        hits = retrieve_chunks(query, records, matrix)
+        hits = retrieve_chunks(query, records, collection)
         print(f"\n{len(hits)} Most relevant passages:")
         print("(Note: RRF scores are multiplied by 100 for readability.)")
         if not hits:
