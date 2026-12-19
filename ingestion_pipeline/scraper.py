@@ -2,6 +2,8 @@
 """
 Simple same-site web crawler.
 
+The output dir is wiped before being populated.
+
 Crawls every reachable page on a site (staying on the starting host), extracts
 the visible text from each HTML page (minus nav, footer, and
 div.mobile-nav/breadcrumbs/sidebar), and writes it to a .txt file whose name
@@ -54,6 +56,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urldefrag, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
+import shutil
 
 import requests
 from bs4 import BeautifulSoup
@@ -289,6 +292,9 @@ def crawl(start_url, output_dir, delay=0.5, max_pages=None, respect_robots=True,
     host = urlparse(start_url).netloc
 
     out = Path(__file__).parent / Path(output_dir)
+    if out.exists():
+        shutil.rmtree(out)
+        print('deleted output dir')
     out.mkdir(parents=True, exist_ok=True)
     manifest_path = out / MANIFEST_NAME
 
