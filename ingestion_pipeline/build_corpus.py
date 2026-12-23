@@ -51,3 +51,4 @@ if __name__ == '__main__':
     build_webscrape_dir()
     parse_raw_data("raw_data")
     run_with_combined_dirs(script_dir / "raw_data_parsed", script_dir / "webscrape_result", rebuild_database)
+    print("Corpus generation complete")

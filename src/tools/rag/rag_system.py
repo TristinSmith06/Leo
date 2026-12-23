@@ -54,13 +54,14 @@ TOP_K_DENSE = 20          # chunks taken from dense (embedding) retrieval
 TOP_K_SPARSE = 20         # chunks taken from sparse (BM25 keyword) retrieval
 TOP_K_FUSED = 5           # most chunks passed to the LLM (best by rerank score, or by RRF score if not reranking)
 USE_RERANKING = True      # True: rerank every fused chunk; False: take the top TOP_K_FUSED by RRF score
-RERANK_MIN_SCORE = 0.3    # reranked chunks scoring below this are not given to the LLM (ignored if USE_RERANKING is False)
+RERANK_MIN_SCORE = 0.1    # reranked chunks scoring below this are not given to the LLM (ignored if USE_RERANKING is False)
 RRF_K = 60                # reciprocal rank fusion constant: score = 1 / (RRF_K + rank)
 BM25_K1 = 1.5             # BM25 term-frequency saturation
 BM25_B = 0.75             # BM25 document-length normalization
 NUM_CTX = 16384           # LLM context window (tokens); must fit the final chunks (~150 tokens each) plus the prompt
 RERANK_MODEL = "Qwen/Qwen3-Reranker-0.6B"   # downloaded from Hugging Face on first use
-RERANK_TASK = "Given a student's question about campus services, people, or policies, retrieve the passages that answer it"
+# RERANK_TASK = "Given a student's question about campus services, people, or policies, retrieve the passages that answer it"
+RERANK_TASK = "Given a student's question or search phrase about campus services, people, offices, or policies, retrieve passages that answer it or give information about the specific person, office, or topic it names"
 RERANK_BATCH = 8         # chunks scored per forward pass; lower it if the GPU runs out of memory
 RERANK_MAX_LENGTH = 1024  # max tokens per (instruction + question + chunk)
 RERANK_DEVICE = "auto"     # "auto" uses a GPU if one is usable; or force "cuda" / "cpu"
@@ -390,10 +391,20 @@ def load_index() -> tuple[list[dict], "chromadb.Collection"]:
     Returns (records, collection). The vectors stay in Chroma; dense search queries it directly.
     Raises RuntimeError if the database is missing or empty: build it with rebuild_database().
     """
+
+    client = _get_client()  # problems here (version, locking, server down) show up as they are
     try:
-        collection = _get_client().get_collection(CHROMA_COLLECTION, embedding_function=None)
+        collection = client.get_collection(CHROMA_COLLECTION, embedding_function=None)
     except Exception as error:
-        raise RuntimeError("No vector database found. Build it with rebuild_database(<directory>) "
+        try:
+            names = [getattr(c, "name", c) for c in client.list_collections()]
+        except Exception:
+            raise error  # can't even list collections, so the original error is the real problem
+        if CHROMA_COLLECTION in names:
+            raise  # the collection exists, so the original error is the real problem
+        where = f"the Chroma server at {CHROMA_HOST}:{CHROMA_PORT}" if CHROMA_HOST else str(CHROMA_DIR)
+        raise RuntimeError(f"No collection named '{CHROMA_COLLECTION}' in {where} (found: {names or 'none'}). "
+                           "Build it with rebuild_database(<directory>) "
                            "(or: python rag_system.py --reindex <directory>).") from error
     total = collection.count()
     if total == 0:
@@ -448,15 +459,15 @@ class BM25:
         return scores
 
 
-_bm25_cache: dict[int, BM25] = {}
+_bm25_cache: dict = {}  # holds the records list it was built from and its BM25 index
 
 
 def get_bm25(records: list[dict]) -> BM25:
     """Build the BM25 index once per loaded set of records (it is fast and not saved to disk)."""
-    key = id(records)
-    if key not in _bm25_cache:
-        _bm25_cache[key] = BM25([r["text"] for r in records])
-    return _bm25_cache[key]
+    if _bm25_cache.get("records") is not records:
+        _bm25_cache["bm25"] = BM25([r["text"] for r in records])
+        _bm25_cache["records"] = records  # keeping the reference means a freed list's id is never reused
+    return _bm25_cache["bm25"]
 
 
 # ---- Reranking (Qwen3-Reranker-0.6B) -----------------------------------------
@@ -764,6 +775,79 @@ def _clean_question(question: str) -> str:
     return question
 
 
+_positions_cache: dict = {}  # holds the records list it was built from and its id -> position map
+
+
+def _positions(records: list[dict]) -> dict[str, int]:
+    """Map chunk id -> position in `records` (built once per loaded set of records)."""
+    if _positions_cache.get("records") is not records:
+        _positions_cache["positions"] = {r["id"]: i for i, r in enumerate(records)}
+        _positions_cache["records"] = records  # keeping the reference means a freed list's id is never reused
+    return _positions_cache["positions"]
+
+
+def _neighbor_ids(chunk_id: str) -> tuple[str, str] | None:
+    """The ids of the chunks just before and after this one in the same file.
+
+    Ids look like "<file path>#<n>", so changing only n can never leave the file. Returns None
+    if the id does not have that form.
+    """
+    file_key, _, number = chunk_id.rpartition("#")
+    if not file_key or not number.isdigit():
+        return None
+    n = int(number)
+    return f"{file_key}#{n - 1}", f"{file_key}#{n + 1}"
+
+
+def _chunk_view(record: dict, positions: dict[str, int]) -> dict:
+    """What an agent sees for a chunk: id, metadata, header, content, and whether neighbors exist."""
+    previous_id, next_id = _neighbor_ids(record["id"]) or ("", "")
+    return {"id": record["id"], "metadata": dict(record["metadata"]), "header": record["header"],
+            "content": record["content"], "has_previous": previous_id in positions,
+            "has_next": next_id in positions}
+
+
+def get_neighbor_chunk(chunk_id: str, direction: str = "next") -> dict:
+    """Return the chunk immediately before or after a chunk, always within the same document.
+
+    Use this when a retrieved chunk is cut off (it ends mid-sentence or mid-list, or its header
+    suggests there is more) to read the text around it.
+
+    Args:
+        chunk_id: The "id" of a chunk returned by retrieve() or by this function.
+        direction: "previous" or "next".
+
+    Returns the neighbor in the same shape as retrieve(verbose=False) (id, metadata, header, content,
+    has_previous, has_next) plus "same_section": True if it has the same header as the chunk you
+    started from. Neighboring chunks can share up to a few dozen characters at the boundary.
+
+    If there is no such chunk, returns {"message": ..., "id": chunk_id} instead (the start or end of
+    the document was reached). If the id or direction is invalid, returns {"error": ...}.
+    """
+    chunk_id = str(chunk_id).strip()
+    direction = str(direction).strip().lower()
+    if direction not in ("previous", "next"):
+        return {"error": f"direction must be 'previous' or 'next', not '{direction}'."}
+    records, _ = _get_index()
+    positions = _positions(records)
+    if chunk_id not in positions:
+        return {"error": f"Unknown chunk id '{chunk_id}'. Use an id returned by retrieve()."}
+
+    origin = records[positions[chunk_id]]
+    previous_id, next_id = _neighbor_ids(chunk_id) or ("", "")
+    position = positions.get(previous_id if direction == "previous" else next_id)
+    # The id already keeps us inside the file; comparing sources is a second safeguard.
+    if position is None or records[position]["metadata"].get("source") != origin["metadata"].get("source"):
+        edge = "first" if direction == "previous" else "last"
+        return {"message": f"This is the {edge} chunk of the document, so there is no {direction} chunk.",
+                "id": chunk_id}
+
+    neighbor = records[position]
+    result = _chunk_view(neighbor, positions)
+    result["same_section"] = neighbor["header"] == origin["header"]
+    return result
+
+
 def retrieve(question: str, verbose: bool = True) -> list[dict]:
     """Run hybrid retrieval and reranking for a question and return the chunks.
 
@@ -771,24 +855,29 @@ def retrieve(question: str, verbose: bool = True) -> list[dict]:
     (best first; RRF order if USE_RERANKING is False). Chunks the reranker scored below
     RERANK_MIN_SCORE are left out, so the list can be empty.
 
-    With verbose=False, each item holds only the chunk's metadata, header and
-    content, which is what an agent needs to answer and cite a source:
+    With verbose=False, each item holds only what an agent needs to answer, cite a source, and
+    read the text around a chunk:
 
-        {"metadata": {"source": "...", "date_extracted": "...", ...},
+        {"id": "housing/move-out.md#2",
+         "metadata": {"source": "...", "date_extracted": "...", ...},
          "header": "...",
-         "content": "..."}
+         "content": "...",
+         "has_previous": True,
+         "has_next": True}
 
-    With verbose=True (default), each item is the full record, including the scores (useful for debugging
-    and evaluation):
+    With verbose=True (default), each item also carries the scores (useful for debugging and
+    evaluation), and the chunk dict has the same fields plus "text":
 
         {"scores": {"rerank": 0.97, "rrf": 0.0328, "dense_rank": 1, "sparse_rank": 4},
-         "chunk":  {"metadata": {...}, "header": "...", "content": "...", "text": "..."}}
+         "chunk":  {"id": "...", "metadata": {...}, "header": "...", "content": "...", "text": "...",
+                    "has_previous": True, "has_next": True}}
 
-    "header" is the section heading ("" if the chunk has none) and "content" is the bare chunk.
-    "text" (verbose only) is the chunk preceded by a line giving its location (folder > file >
-    section header); it is what is embedded, keyword-searched and reranked. "rrf" is the raw RRF
-    score (not multiplied by 100). "rerank" is None when reranking is off, and a rank is None if
-    that retriever did not return the chunk.
+    "id" identifies the chunk for get_neighbor_chunk(). "has_previous" / "has_next" say whether the
+    document has a chunk before / after this one. "header" is the section heading ("" if the chunk
+    has none) and "content" is the bare chunk. "text" (verbose only) is the chunk preceded by a line
+    giving its location (folder > file > section header); it is what is embedded, keyword-searched
+    and reranked. "rrf" is the raw RRF score (not multiplied by 100). "rerank" is None when
+    reranking is off, and a rank is None if that retriever did not return the chunk.
 
     Args:
         question: The question to search for. Must not be blank (raises ValueError).
@@ -800,14 +889,13 @@ def retrieve(question: str, verbose: bool = True) -> list[dict]:
     if len(hits) == 0:
         return [{'Retrieval Failed' : f'0 relevant documents found after searching ({question})'}]
 
+    positions = _positions(records)
     if verbose:
         return [{"scores": {"rerank": h["rerank_score"], "rrf": h["rrf_score"],
                             "dense_rank": h["dense_rank"], "sparse_rank": h["sparse_rank"]},
-                 "chunk": {"metadata": dict(h["metadata"]), "header": h["header"],
-                           "content": h["content"], "text": h["text"]}}
+                 "chunk": {**_chunk_view(h, positions), "text": h["text"]}}
                 for h in hits]
-    return [{"metadata": dict(h["metadata"]), "header": h["header"], "content": h["content"]}
-            for h in hits]
+    return [_chunk_view(h, positions) for h in hits]
 
 
 def answer(question: str) -> str:

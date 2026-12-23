@@ -1,235 +1,149 @@
-# Leo: A Freed-Hardeman RAG System
+﻿# Leo: A Freed-Hardeman RAG System
 
-Leo is RAG system designed to serve as an information aggregator for the various news and policy sources present on Freed-Hardeman's campus, providing a more unified information source for students. faculty, and staff. While the corpus for Leo is not stored inside this repo, the system can be repurposed to support a different corpus and different external ingestion methods.
+Leo is an agentic RAG system designed to aggregate information from Freed-Hardeman University (FHU) news and policy sources into a single assistant for students, faculty, and staff. The repository does not include the full document corpus; instead, it provides an ingestion pipeline for building a searchable corpus from FHU web pages and local source documents. The system can also be adapted to a different corpus and ingestion sources.
 
-This system is designed to run on an in-house DGX Spark and is able to perform all the steps of its pipeline locally, requiring no external dependencies, daemons, or APIs. The specific parameters inside this repo were optimized for the aforementioned DGX Spark, so these values may require modification if Leo is to be run on a wildly different system.
+Alongside the agentic assistant, Leo includes an automated ingestion pipeline and evaluation scripts for measuring retrieval and response quality.
 
+Leo was originally designed for local/in-house use (e.g., a DGX Spark) with no external API dependencies. The codebase still contains local Ollama-based inference components, but the current agentic application entrypoint uses Anthropic for model inference and supports LangSmith tracing.
 
-## How it works
+## Features
 
-**Indexing.** Leo reads every `.txt` and `.md` file under `data/`, extracts optional frontmatter,
-splits the text at headings, and packs whole sentences into chunks of up to 500 characters. Each
-chunk is stored with its metadata (source, header, and any other frontmatter fields) and embedded
-with `qwen3-embedding:0.6b`. The result is saved to `index.json`.
+- **Agentic Q&A (LangGraph):** A tool-using assistant that answers FHU-related questions through an agent loop (`agent` <-> `tools`).
+- **Hybrid RAG retrieval:** Dense semantic search (Chroma + Ollama embeddings) combined with BM25 keyword search, fused with Reciprocal Rank Fusion (RRF).
+- **Optional reranking:** Local reranking with `Qwen/Qwen3-Reranker-0.6B` (Transformers/PyTorch) to improve passage selection.
+- **Chunk context expansion:** A neighbor-chunk tool fetches the previous/next chunk from the same source when a retrieved excerpt is cut off.
+- **Latest announcements integration:** A dedicated tool scrapes FHU announcements, caches them locally, and exposes them separately from the static RAG corpus.
+- **Corpus ingestion pipeline:** Scripts for crawling FHU pages, parsing local documents, and rebuilding the Chroma index.
+- **Evaluation utilities:** Retrieval hit-rate checks and LLM-as-a-judge response evaluation scripts.
 
-Each chunk has two text forms: `content` (the bare chunk, which the LLM reads) and `text` (the
-chunk prefixed with its folder, file, and section, which is used for searching).
+## Project Structure
 
-**Answering a question.**
-
-1. **Two searches.** Embedding (meaning-based) search and BM25 (keyword) search each return their
-   top 30 chunks.
-2. **Merge.** The two lists are combined with reciprocal rank fusion.
-3. **Rerank.** `Qwen3-Reranker-0.6B` scores every merged chunk from 0 to 1. Chunks below `0.3` are
-   dropped, and the best 8 are kept.
-4. **Prompt.** The model gets the system prompt from `llm.yaml`, plus a user message containing the
-   date, the announcements, the chunks, and the question.
-5. **Answer.** The reply is streamed from Ollama.
-
-If no chunk passes the cutoff, the prompt says `(No additional relevant document chunks were
-retrieved.)` and the model still gets the date and announcements. With `USE_RERANKING = False`, the
-top 8 by fusion score are used and there is no cutoff.
-
-The user message looks like this:
-
-```
-<current_date>Friday, November 6, 2026</current_date>
-<most_recent_announcements>...</most_recent_announcements>
-<retrieved_context>
-  <document>
-    <source>housing/move-out.md</source>
-    <date_extracted>2026-11-21T19:07:54-06:00</date_extracted>
-    <header>Housing > Deadlines</header>
-    <context>Residents must check out by noon...</context>
-  </document>
-  ...
-</retrieved_context>
-<student_question>...</student_question>
-```
-
-Every frontmatter field gets its own tag. The `<header>` tag appears only when the chunk has a
-header, and a file with no frontmatter gets its file path as `<source>` and no date tag.
-
-**Announcements.** `announcementCache.py` runs a background thread that fetches the latest
-announcements at startup and then every 60 minutes. It rewrites its cache file (`announcements.md`)
-only when the content has changed. The full text goes into every prompt.
-
----
-
-## Setup
-
-You need Python 3.10 or newer and a running Ollama.
-
-```
-pip install -U ollama numpy pyyaml
-pip install torch transformers        # reranker (not needed if USE_RERANKING = False)
-pip install pandas tqdm               # evaluation script only
-
-ollama pull qwen3-embedding:0.6b
-ollama pull qwen3:30b-a3b-instruct-2507-q4_K_M    # must match "model" in llm.yaml
-ollama pull qwen3:8b                              # evaluation judge only
+```text
+.
+├── main.py                         # Agentic CLI entrypoint (terminal REPL)
+├── config/
+│   └── llm.yaml                    # Local RAG/LLM settings and prompt used by rag_system.py
+├── src/
+│   ├── app/
+│   │   └── leo.py                  # Builds initial agent state and invokes the graph
+│   ├── agent/
+│   │   ├── graph.py                # LangGraph state graph (agent + tools loop)
+│   │   ├── nodes.py                # Agent system prompt and model invocation node
+│   │   ├── model.py                # Chat model configuration/tool binding
+│   │   └── state.py                # Agent state schema
+│   └── tools/
+│       ├── registry.py             # Tools exposed to the agent
+│       ├── rag/
+│       │   ├── tool.py             # rag_search / get_neighboring_chunk tool wrappers
+│       │   └── rag_system.py       # Core RAG engine (chunking, indexing, retrieval, reranking)
+│       └── announcements/
+│           ├── tool.py                     # get_most_recent_announcements tool
+│           ├── announcementCache.py        # Cache refresh/storage for announcements
+│           └── announcementExtraction.py   # Scrapes and parses announcement content
+├── ingestion_pipeline/
+│   ├── scraper.py                  # Crawls fhu.edu and exports page text files
+│   ├── raw_data_ingester.py        # Parses local PDF/MD/TXT files into normalized text
+│   └── build_corpus.py             # Orchestrates scrape + parse + index rebuild
+├── eval/                           # Retrieval and response evaluation scripts
+├── chroma_db/                      # Local Chroma vector DB (generated/runtime data)
+├── requirements.txt
+└── pyproject.toml
 ```
 
-The reranker (`Qwen/Qwen3-Reranker-0.6B`, about 1.2 GB) downloads automatically from Hugging Face the
-first time a question is reranked. Reranking is not required (Leo will default to straight RRF if reranking is disabled), but it does greatly increase retrieval quality.
+## How Leo Works
 
-**`config/llm.yaml`** is required. All keys below are read, and a missing one raises an error. The
-values shown are examples:
+### 1) Agentic runtime (primary app)
+The main entrypoint is `main.py`.
 
-```yaml
-model: qwen3:30b-a3b-instruct-2507-q4_K_M
-temperature: 0.2
-top_p: 0.8
-top_k: 20
-min_p: 0.0
-max_answer_tokens: 768
-system_prompt: |
-  Your rules for the assistant go here.
+1. Loads environment variables.
+2. Builds the LangGraph application once.
+3. Starts a terminal loop (`You:` prompt).
+4. For each question, creates an initial agent state (message, timestamp, tracking fields) and invokes the graph.
+5. The agent model decides whether to answer directly or call tools.
+6. Tool results are returned to the agent until a final answer is produced.
+
+The agent currently uses an Anthropic chat model (configured in `src/agent/model.py`) and exposes these tools:
+- `rag_search(query)`: retrieves relevant chunks from the indexed FHU corpus
+- `get_neighboring_chunk(id, direction)`: fetches adjacent chunks from the same document
+- `get_most_recent_announcements()`: returns the latest cached announcements
+
+### 2) RAG retrieval (core engine)
+The RAG engine lives in `src/tools/rag/rag_system.py` and is used by the agent tools.
+
+At query time it:
+- embeds the query (Ollama embedding model)
+- runs dense retrieval against Chroma and sparse retrieval with BM25
+- fuses results with RRF
+- optionally reranks fused candidates with a local reranker
+- returns the top chunks (with metadata/source IDs) for grounding
+
+The same module also contains indexing/rebuild utilities and a standalone local CLI/`answer()` path for Ollama-based generation (separate from the main agentic `main.py` flow).
+
+## Ingestion Pipeline
+
+The ingestion pipeline builds the corpus and Chroma index used by `rag_search`. The orchestrator is `ingestion_pipeline/build_corpus.py`.
+
+### What the pipeline does
+
+1. **Crawl FHU web content (`ingestion_pipeline/scraper.py`)**
+   - Starts from `https://fhu.edu` and crawls same-host pages.
+   - Skips non-HTML assets and configured ignored paths (for example, events and campus directory pages).
+   - Removes non-content elements (nav/footer/scripts/etc.) and extracts visible text.
+   - Preserves link targets inline in the extracted text.
+   - Writes one `.txt` file per page to `ingestion_pipeline/webscrape_result/` with YAML frontmatter:
+     - `source`: page URL
+     - `last_updated`: extraction timestamp (regular pages)
+     - `publish_date`: scraped post date for news pages (when available)
+
+2. **Parse local raw documents (`ingestion_pipeline/raw_data_ingester.py`)**
+   - Reads `.pdf`, `.md`, and `.txt` files recursively from `ingestion_pipeline/raw_data/`.
+   - Extracts text (PyMuPDF for PDFs).
+   - Writes normalized `.txt` files to `ingestion_pipeline/raw_data_parsed/` with YAML frontmatter (`source` = original filename).
+   - Flattens output filenames and adds numeric suffixes to prevent collisions.
+
+3. **Combine sources and rebuild the vector index (`ingestion_pipeline/build_corpus.py`)**
+   - Runs the scraper and raw-document ingester.
+   - Copies `raw_data_parsed/` and `webscrape_result/` into a temporary combined directory.
+   - Calls `tools.rag.rag_system.rebuild_database(...)` to:
+     - load `.txt`/`.md` documents
+     - split them into chunks (heading-aware chunking with overlap)
+     - generate embeddings
+     - rebuild the local Chroma collection (`leo_chunks`) with chunk metadata
+
+### Running the ingestion pipeline
+
+From the repository root (with dependencies installed and project imports configured):
+
+```bash
+python ingestion_pipeline/build_corpus.py
 ```
 
-**GPU notes.** The reranker runs through PyTorch, not Ollama, and uses a GPU automatically when
-PyTorch can run on it (otherwise it falls back to the CPU and prints a note).
+Notes:
+- The indexing step uses Ollama embeddings (`qwen3-embedding:0.6b` by default), so Ollama must be running and the embedding model must be available.
+- The raw-document step expects source files in `ingestion_pipeline/raw_data/`.
+- Rebuilds replace/recreate the Chroma collection used by retrieval.
 
-- A plain `pip install torch` on Windows is often a CPU-only build.
-- Recent PyTorch CUDA builds dropped GTX 10-series (Pascal) cards. The CUDA 12.6 build still works:
-  `pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cu126`
-- If loading the reranker quits silently on Windows, that is a known transformers 5 problem. The
-  script already works around it; if it persists, try `pip install "transformers<5"`.
+## Running the Agentic App
 
----
+Run the terminal assistant from the repository root:
 
-## Usage
-
-**Chat in the terminal** (from the folder containing `rag/` and `external_ingestion/`):
-
-```
-python -m rag.leo_system
-python -m rag.leo_system --reindex     # rebuild the index first
+```bash
+python main.py
 ```
 
-Each question prints the retrieved passages (source, rerank score, and RRF score x 100) and then
-streams the answer. Press Enter on a blank line to quit.
+Setup notes:
+- Install dependencies from `requirements.txt` (and/or install the project with `pip install -e .`).
+- Configure required environment variables in `.env` (for example, Anthropic/LangSmith credentials as needed by your setup).
+- The agentic app uses Anthropic for generation, but `rag_search` still depends on the local Chroma index and Ollama embeddings for retrieval.
 
-**Reindexing.** The index rebuilds on its own only when the embedding model, chunk size, chunk
-overlap, document prefix, or chunker version changes. It does not notice edited, added, or deleted
-documents, so run with `--reindex` (or delete `index.json`) after changing anything in `data/`.
+## Local Ollama Components (Alternate/Legacy Path)
 
-**From Python:**
+The repository retains local Ollama-based RAG components in `src/tools/rag/rag_system.py` (including `answer()` and a CLI flow) and model settings in `config/llm.yaml`. This local generation path is useful for experimentation, but it is separate from the primary LangGraph + Anthropic runtime launched by `main.py`.
 
-```python
-from rag.leo_system import answer, retrieve
+## Evaluation
 
-answer("When is the cafe open on Fridays?")      # -> the full reply as a string, nothing printed
+The `eval/` directory includes:
+- `eval/retrieval_eval.py`: quick retrieval hit-rate checks against expected source fragments
+- `eval/responseEval/responseEval.py`: batch response evaluation using an LLM-as-a-judge workflow
 
-retrieve("When is the cafe open on Fridays?")
-# -> chunks that would reach the LLM, best first (reranker order):
-# [{"scores": {"rerank": 0.97, "rrf": 0.0328, "dense_rank": 1, "sparse_rank": 4},
-#   "chunk":  {"metadata": {...}, "header": "...", "content": "...", "text": "..."}}, ...]
-```
-
-`answer()` runs exactly the same pipeline as the CLI. `retrieve()` returns an empty list if nothing
-passes the cutoff, and `rrf` is the raw score. Both raise `ValueError` on a blank question. The
-index loads on the first call and is then reused.
-
-**Evaluating answers.** Put `LeoResponseEvalAnswerable.csv` next to `responseEval.py`, with the
-columns `id`, `question`, and `ground_truth`, then run `python responseEval.py`. For each row it gets
-Leo's answer and has a judge model (`qwen3:8b`) score it from 1 to 5 for correctness, relevance, and
-completeness. Results go to `leo_response_evaluation_results.csv` (your columns, plus the answer,
-scores, the judge's reasoning, an overall score, and any error), and averages are printed.
-
----
-
-## Writing documents for Leo
-
-Optional frontmatter at the very top of a file becomes metadata included in the chunk's XML tags:
-
-```markdown
----
-source: "https://www.example.edu/housing/move-out"
-date_extracted: "2026-11-21T19:07:54-06:00"
----
-# Housing
-## Move-out
-Residents must check out by noon on the last day of finals.
-```
-
-- **Every frontmatter field is shown to the LLM** exactly as written, so keep out anything you
-  would not want repeated.
-- **`source`** is what the model can cite. Without it, the source is the file's path inside `data/`.
-- **Headings** are markdown `#` lines and short lines ending in `?`. Everything after a heading
-  belongs to it until the next heading, so start a new heading at each topic change.
-- **Write each passage to stand alone.** Name the subject every time ("The Writing Center is open
-  Monday to Thursday...", not "It is open..."), use full sentences instead of tables, keep a rule
-  with its exceptions, use real dates, and use the words students actually use.
-- **Keep one source of truth per fact,** and remove outdated files.
-
----
-
-## Settings you are most likely to change
-
-Constants at the top of `leo_system.py` (each is commented there):
-
-| Setting | Default | Effect |
-|---|---|---|
-| `TOP_K_DENSE`, `TOP_K_SPARSE` | 30, 30 | Candidates from each search; lower them for faster reranking |
-| `TOP_K_FUSED` | 8 | Most chunks sent to the LLM |
-| `USE_RERANKING` | `True` | Turn the reranker off to skip it entirely |
-| `RERANK_MIN_SCORE` | 0.3 | Reranked chunks scoring below this are dropped |
-| `CHUNK_SIZE`, `CHUNK_OVERLAP` | 500, 80 | Chunk length and overlap (changing them triggers a rebuild) |
-| `NUM_CTX` | 16384 | LLM context window in tokens |
-| `RERANK_DEVICE`, `RERANK_DTYPE`, `RERANK_BATCH` | auto, auto, 16 | Where and how the reranker runs |
-| `EMBED_TASK`, `RERANK_TASK` | campus Q&A sentence | Instruction given to the embedder and reranker |
-
-The model, temperature, sampling settings, answer length cap, and system prompt are in `llm.yaml`.
-
----
-
-## Things to know
-
-- **Announcements use context.** They are sent in full with every question, and Ollama silently
-  truncates prompts that exceed `NUM_CTX`. To check, look at `prompt_eval_count` in the last
-  streamed chunk (it should be well below `NUM_CTX`) and at `done_reason` (`length` means the answer
-  hit the token cap).
-- **`RERANK_MIN_SCORE` is tuned, not universal.** Scores depend on `RERANK_TASK` and the chunk text,
-  so recheck the value after changing either, or after changing the documents.
-- **Reranking is the slowest step.** Up to 60 chunks are scored per question, and the first question
-  also loads the model.
-- **The answer length cap is `max_answer_tokens` in `llm.yaml`.** The `MAX_ANSWER_TOKENS` constant in
-  `leo_system.py` is not used.
-- **Call it outside an event loop at first.** `load_index()` uses `asyncio.run()` to start the
-  announcement worker, so the first `answer()`/`retrieve()` call fails inside a running event loop.
-  Load the index at startup, or call through `asyncio.to_thread(...)`.
-- **`announcementCache.py` run on its own exits immediately,** because its worker is a daemon thread.
-  For a one-off refresh use `asyncio.run(refresh_announcements())`. Announcements may also be empty
-  until the first background fetch finishes.
-- **The evaluation judge never sees the retrieved chunks.** It grades answers against the ground
-  truth, so it measures answer quality, not retrieval. Results also shift with the date and live
-  announcements.
-- Only `.txt` and `.md` files are indexed, and keyword search is English-only with no stemming.
-
----
-
-## For LLMs and AI coding assistants
-
-- **Prompt and model settings live in `config/llm.yaml`,** not in the code. Retrieval and prompt
-  building are in `leo_system.py`.
-- **Keep the CLI and the wrappers equivalent.** Put shared logic in `retrieve_chunks`,
-  `build_messages`, and `generate_stream`, not in one caller.
-- **`retrieve_chunks` and `retrieve` are different functions.** The first is internal and returns flat
-  dicts (`rrf_score`, `rerank_score`, `dense_rank`, `sparse_rank`, plus the record). The second is the
-  public wrapper that returns `{"scores": ..., "chunk": ...}`.
-- **Record shape:** `{"metadata": {...}, "header": str, "content": str, "text": str}`, with
-  `metadata["source"]` always present. `text` is for embedding, BM25, and reranking; `content` is for
-  the LLM.
-- **If you change chunking, frontmatter, or record logic, bump `"chunker"` in `index_meta()`** so old
-  indexes rebuild. Changing `DOC_PREFIX` or the embedding model also rebuilds; changing `QUERY_PREFIX`
-  does not.
-- **The RRF score is stored raw.** It is multiplied by 100 only when the CLI prints it.
-- **`format_document()` rules:** one tag per metadata field, `<header>` only for a non-empty header,
-  and `document`, `header`, and `context` are reserved names (prefixed with `meta_` if a frontmatter
-  key collides).
-- **With `USE_RERANKING = False`, rerank scores are `None`;** never compare them to the cutoff.
-- **Keep `torch` and `transformers` imports inside `get_reranker()` / `rerank_scores()`,** so the
-  system runs without them when reranking is off. Keep the `HF_DEACTIVATE_ASYNC_LOAD` line; it is a
-  Windows crash workaround.
-- **Source files use Windows (CRLF) line endings.** Preserve them when editing.
+These scripts support regression checks as the corpus, prompts, retrieval settings, and tools change.

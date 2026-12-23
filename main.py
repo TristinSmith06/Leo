@@ -18,7 +18,7 @@ def main():
     # Set to False to disable LangSmith tracing for each invocation.
     enable_tracing = True
 
-    print("Agentic RAG system started.")
+    print("Leo system started.")
     print("Type 'exit' to quit.\\n")
 
     while True:
